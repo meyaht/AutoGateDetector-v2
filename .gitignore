@@ -1,0 +1,16 @@
+# Data files
+*.npy
+*.e57
+*.las
+
+# Results
+results/*/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.env
+
+# IDE
+.vscode/

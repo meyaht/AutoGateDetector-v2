@@ -3,7 +3,7 @@
 Usage:
     python pipeline.py <cloud.npy> [options]
 
-    --axis X|Y|both|auto  Slice axis — X, Y, both (scans XZ and YZ), or auto (default: auto=Y)
+    --axis X|Y|both|auto|Z  Slice axis — X, Y, both, auto (default: auto=Y), or Z (Z-pass)
     --step 0.5      Step between slices in metres (default: 0.5)
     --thickness 0.5 Slab thickness in metres (default: 0.5)
     --zmin 1.5      Min Z to keep (default: 1.5)
@@ -189,6 +189,138 @@ def _make_plan_thumb_base(
         "h":     thumb_h,
         "PAD":   PAD,
     }
+
+
+def _make_elevation_thumb_base(
+    pts: np.ndarray,
+    bounds: dict,
+    thumb_w: int = 680,
+    thumb_h: int = 1400,
+) -> dict:
+    """Pre-render the XZ elevation view looking north from the south.
+
+    X is horizontal, Z is vertical.  All cloud points are projected onto XZ
+    (Y depth is ignored).  Pre-rendered once and copy-annotated per Z-slice.
+    """
+    from PIL import Image
+
+    PAD = 40
+    x_min, x_max = bounds["xmin"], bounds["xmax"]
+    z_min, z_max = bounds["zmin"], bounds["zmax"]
+    x_range = max(x_max - x_min, 1e-6)
+    z_range = max(z_max - z_min, 1e-6)
+    scale = min((thumb_w - 2 * PAD) / x_range, (thumb_h - 2 * PAD) / z_range)
+
+    rng = np.random.default_rng(2)
+    n = min(150_000, len(pts))
+    idx = rng.choice(len(pts), n, replace=False)
+    sub = pts[idx]
+    x = sub[:, 0].astype(np.float32)
+    z = sub[:, 2].astype(np.float32)
+
+    buf = np.full((thumb_h, thumb_w, 3), (18, 18, 28), dtype=np.uint8)
+    px_arr = np.clip((PAD + (x - x_min) * scale).astype(np.int32), 0, thumb_w - 1)
+    py_arr = np.clip((thumb_h - PAD - (z - z_min) * scale).astype(np.int32), 0, thumb_h - 1)
+    buf[py_arr, px_arr] = (55, 100, 145)
+
+    print(f"[pipeline] Elevation thumbnail base rendered ({thumb_w}x{thumb_h})", flush=True)
+    return {
+        "img":   Image.fromarray(buf),
+        "scale": scale,
+        "x_min": x_min,
+        "z_min": z_min,
+        "w":     thumb_w,
+        "h":     thumb_h,
+        "PAD":   PAD,
+    }
+
+
+def _save_z_slice_image(
+    uv_xy: np.ndarray,
+    pos_z: float,
+    elevation_thumb: dict,
+    run_dir: Path,
+) -> str:
+    """Render a Z-slice combined image and save as PNG.
+
+    Left panel: XZ elevation thumbnail with a horizontal line at pos_z.
+    Right panel: XY scatter for this Z slab (X horizontal, Y vertical).
+
+    No gates or pipe circles — Z-pass is image-only.
+    Returns the filename for reference.
+    """
+    from PIL import Image, ImageDraw, ImageFont
+
+    W, H = 2400, 1400
+    PAD = 80
+
+    fname = f"slice_Z_{pos_z:.2f}m.png"
+    fpath = run_dir / fname
+
+    uv_plot = uv_xy
+    if len(uv_xy) > 100_000:
+        rng = np.random.default_rng(0)
+        uv_plot = uv_xy[rng.choice(len(uv_xy), 100_000, replace=False)]
+
+    u_min, v_min = uv_plot.min(axis=0)
+    u_max, v_max = uv_plot.max(axis=0)
+    u_range = max(u_max - u_min, 1e-6)
+    v_range = max(v_max - v_min, 1e-6)
+    scale = min((W - 2 * PAD) / u_range, (H - 2 * PAD) / v_range)
+
+    # Right panel: XY scatter
+    buf = np.full((H, W, 3), (26, 26, 26), dtype=np.uint8)
+    pts_px_x = np.clip((PAD + (uv_plot[:, 0] - u_min) * scale).astype(np.int32), 0, W - 1)
+    pts_px_y = np.clip((H - PAD - (uv_plot[:, 1] - v_min) * scale).astype(np.int32), 0, H - 1)
+    buf[pts_px_y, pts_px_x] = (136, 136, 136)
+    img = Image.fromarray(buf)
+    draw = ImageDraw.Draw(img)
+
+    GRID_COL = (55, 55, 65)
+    for u_m in range(int(np.floor(u_min)), int(np.ceil(u_max)) + 1):
+        px = int(PAD + (u_m - u_min) * scale)
+        if PAD <= px < W - PAD:
+            draw.line([(px, PAD), (px, H - PAD)], fill=GRID_COL, width=2)
+    for v_m in range(int(np.floor(v_min)), int(np.ceil(v_max)) + 1):
+        py = int(H - PAD - (v_m - v_min) * scale)
+        if PAD <= py < H - PAD:
+            draw.line([(PAD, py), (W - PAD, py)], fill=GRID_COL, width=2)
+
+    try:
+        font    = ImageFont.truetype("C:/Windows/Fonts/consola.ttf", 26)
+        lbl_font = ImageFont.truetype("C:/Windows/Fonts/consola.ttf", 20)
+    except Exception:
+        font = lbl_font = ImageFont.load_default()
+
+    draw.text((W // 2 - 40, H - 36), "X (m)", fill=(180, 180, 180), font=font)
+    draw.text((8, H // 2 - 40), "Y\n(m)", fill=(180, 180, 180), font=font)
+    draw.text((PAD, 12), f"Z = {pos_z:.2f} m — XY plan slice  ({len(uv_xy):,} pts)",
+              fill=(255, 255, 255), font=font)
+
+    # Left panel: elevation thumbnail with line at pos_z
+    tw     = elevation_thumb["w"]
+    th     = elevation_thumb["h"]
+    tpad   = elevation_thumb["PAD"]
+    tscale = elevation_thumb["scale"]
+    tx_min = elevation_thumb["x_min"]
+    tz_min = elevation_thumb["z_min"]
+
+    thumb = elevation_thumb["img"].copy()
+    tdraw = ImageDraw.Draw(thumb)
+
+    py_line = int(th - tpad - (pos_z - tz_min) * tscale)
+    if 0 <= py_line < th:
+        tdraw.line([(0, py_line), (tw, py_line)], fill=(200, 200, 60), width=2)
+
+    tdraw.line([(tw - 1, 0), (tw - 1, th)], fill=(60, 60, 80), width=4)
+    tdraw.text((8, 8), "XZ Elevation", fill=(120, 120, 140), font=lbl_font)
+
+    combined_h = max(th, H)
+    combined = Image.new("RGB", (tw + W, combined_h), color=(26, 26, 26))
+    combined.paste(thumb, (0, 0))
+    combined.paste(img,   (tw, 0))
+    combined.save(fpath)
+    return fname
 
 
 def _save_slice_image(
@@ -835,6 +967,71 @@ def _bottom_beam_pipe_search(
     return new_circles
 
 
+def run_z_pass(
+    pts: np.ndarray,
+    run_dir: Path,
+    step_m: float = 0.10,
+    thickness_m: float = 0.10,
+) -> None:
+    """Scan the full cloud along Z in step_m increments.
+
+    No gate or pipe detection.  Produces:
+        plan.png                  — high-res XY top-down view (full cloud, no gates)
+        slice_Z_X.XXm.png         — per-Z combined image (XZ elevation left, XY scatter right)
+    """
+    bounds = cloud_bounds(pts)
+    z_min  = float(bounds["zmin"])
+    z_max  = float(bounds["zmax"])
+
+    positions = np.arange(z_min + thickness_m / 2, z_max, step_m)
+    n_pos = len(positions)
+
+    print(f"", flush=True)
+    print(f"[pipeline] ═══ Z-pass  ({n_pos} slices, Z={z_min:.2f}–{z_max:.2f} m, "
+          f"step={step_m*100:.0f} cm, thickness={thickness_m*100:.0f} cm) ═══", flush=True)
+
+    # High-res plan (XY, no gates)
+    _save_plan_image(pts, [], run_dir)
+
+    # Elevation thumbnail — pre-rendered once, reused per slice
+    elev_thumb = _make_elevation_thumb_base(pts, bounds)
+
+    t_start   = time.time()
+    BAR_W     = 28
+    done_count = [0]
+    bar_lock  = threading.Lock()
+
+    def _bar(done, elapsed):
+        frac   = done / max(n_pos, 1)
+        filled = int(BAR_W * frac)
+        bar    = "=" * filled + (">" if filled < BAR_W else "=") + " " * max(0, BAR_W - filled - 1)
+        return f"\r  Z: [{bar}] {done}/{n_pos}  {elapsed:.0f}s  "
+
+    def _z_worker(pos):
+        half = thickness_m / 2
+        mask = (pts[:, 2] >= pos - half) & (pts[:, 2] < pos + half)
+        sub  = pts[mask]
+        if len(sub) < 10:
+            return None
+        uv_xy    = sub[:, :2]   # X, Y
+        img_fname = _save_z_slice_image(uv_xy, float(pos), elev_thumb, run_dir)
+        return img_fname
+
+    n_workers = max(1, (os.cpu_count() or 4) - 1)
+    with ThreadPoolExecutor(max_workers=n_workers) as executor:
+        future_map = {executor.submit(_z_worker, float(p)): float(p) for p in positions}
+        for future in as_completed(future_map):
+            future.result()   # surface exceptions immediately
+            with bar_lock:
+                done_count[0] += 1
+                sys.stdout.write(_bar(done_count[0], time.time() - t_start))
+                sys.stdout.flush()
+
+    sys.stdout.write("\n")
+    elapsed = time.time() - t_start
+    print(f"[pipeline] Z-pass done — {n_pos} slices in {elapsed:.0f}s", flush=True)
+
+
 def run_pipeline(
     cloud_path: str,
     axis: str = "auto",
@@ -1128,8 +1325,8 @@ def _push_and_launch_gatedetector(gates_json: Path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="AutoGateDetector — headless gate detection")
     parser.add_argument("cloud", help="Path to .npy point cloud")
-    parser.add_argument("--axis", default="auto", choices=["X", "Y", "both", "auto"],
-                        help="Scan axis — X, Y, both, or auto (default: auto)")
+    parser.add_argument("--axis", default="auto", choices=["X", "Y", "both", "auto", "Z"],
+                        help="Scan axis — X, Y, both, auto, or Z (Z-pass: XY slices along height)")
     parser.add_argument("--step", type=float, default=0.5,
                         help="Slice step in metres (default: 0.5)")
     parser.add_argument("--thickness", type=float, default=0.5,
@@ -1151,14 +1348,21 @@ if __name__ == "__main__":
     if not out_dir.is_absolute():
         out_dir = Path(__file__).parent / out_dir
 
-    run_pipeline(
-        cloud_path=args.cloud,
-        axis=args.axis,
-        step_m=args.step,
-        thickness_m=args.thickness,
-        zmin=args.zmin,
-        zmax=args.zmax,
-        out_dir=str(out_dir),
-        launch=not args.no_launch,
-        launch_gd=not args.no_gd,
-    )
+    if args.axis.upper() == "Z":
+        pts = load_cloud(args.cloud)
+        ts      = time.strftime("%Y%m%dT%H%M%S")
+        run_dir = out_dir / ts
+        run_dir.mkdir(parents=True, exist_ok=True)
+        run_z_pass(pts, run_dir, step_m=args.step, thickness_m=args.thickness)
+    else:
+        run_pipeline(
+            cloud_path=args.cloud,
+            axis=args.axis,
+            step_m=args.step,
+            thickness_m=args.thickness,
+            zmin=args.zmin,
+            zmax=args.zmax,
+            out_dir=str(out_dir),
+            launch=not args.no_launch,
+            launch_gd=not args.no_gd,
+        )

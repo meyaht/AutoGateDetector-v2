@@ -319,7 +319,7 @@ def _save_z_slice_image(
     combined = Image.new("RGB", (tw + W, combined_h), color=(26, 26, 26))
     combined.paste(thumb, (0, 0))
     combined.paste(img,   (tw, 0))
-    combined.save(fpath)
+    combined.save(fpath, compress_level=0)
     return fname
 
 
@@ -972,7 +972,7 @@ def run_z_pass(
     run_dir: Path,
     step_m: float = 0.10,
     thickness_m: float = 0.10,
-) -> None:
+) -> list:
     """Scan the full cloud along Z in step_m increments.
 
     No gate or pipe detection.  Produces:
@@ -997,31 +997,81 @@ def run_z_pass(
     elev_thumb = _make_elevation_thumb_base(pts, bounds)
 
     t_start   = time.time()
-    BAR_W     = 28
+    BAR_W     = 40
     done_count = [0]
     bar_lock  = threading.Lock()
 
     def _bar(done, elapsed):
         frac   = done / max(n_pos, 1)
         filled = int(BAR_W * frac)
-        bar    = "=" * filled + (">" if filled < BAR_W else "=") + " " * max(0, BAR_W - filled - 1)
-        return f"\r  Z: [{bar}] {done}/{n_pos}  {elapsed:.0f}s  "
+        bar    = "\u2501" * filled + ("\u257a" if filled < BAR_W else "\u2501") + " " * max(0, BAR_W - filled - 1)
+        pct    = f"{frac*100:5.1f}%"
+        cnt    = f"{done}/{n_pos}"
+        if done > 0 and elapsed > 0:
+            eta_s  = elapsed / done * (n_pos - done)
+            eta    = f"eta {int(eta_s//60):02d}:{int(eta_s%60):02d}"
+            rate   = f"{done/elapsed:.1f} slice/s"
+        else:
+            eta    = "eta --:--"
+            rate   = ""
+        return f"\r  {bar} {pct}  {cnt}  {elapsed:.0f}s  {rate}  {eta}  "
+
+    CHUNK = 50_000_000  # rows per Z-mask chunk — keeps peak bool alloc ~150 MB
+
+    def _comb_score(coords: np.ndarray, bin_m: float = 0.05):
+        """Return (score, peak_positions) for a 1D coordinate array.
+
+        Score = n_peaks * regularity, where regularity = 1 / (CV of inter-peak gaps + 0.1).
+        High score means many evenly-spaced peaks — the structural beam comb signature.
+        """
+        if len(coords) < 50:
+            return 0.0, []
+        lo, hi = float(coords.min()), float(coords.max())
+        if hi - lo < 1.0:
+            return 0.0, []
+        bins  = np.arange(lo, hi + bin_m, bin_m)
+        hist, edges = np.histogram(coords, bins=bins)
+        hist_norm = hist / (hist.max() + 1e-6)
+        min_dist  = max(1, int(0.5 / bin_m))   # peaks at least 0.5 m apart
+        peaks, _  = find_peaks(hist_norm, height=0.15, distance=min_dist)
+        if len(peaks) < 2:
+            return 0.0, []
+        gaps        = np.diff(peaks).astype(float)
+        cv          = np.std(gaps) / (np.mean(gaps) + 1e-6)
+        regularity  = 1.0 / (cv + 0.1)
+        score       = float(len(peaks)) * regularity
+        peak_pos    = (edges[peaks] + bin_m / 2).tolist()
+        return score, peak_pos
 
     def _z_worker(pos):
-        half = thickness_m / 2
-        mask = (pts[:, 2] >= pos - half) & (pts[:, 2] < pos + half)
-        sub  = pts[mask]
+        half  = thickness_m / 2
+        z_lo  = pos - half
+        z_hi  = pos + half
+        parts = []
+        for start in range(0, len(pts), CHUNK):
+            z_chunk  = pts[start:start + CHUNK, 2]           # strided view, no copy
+            chunk_ok = (z_chunk >= z_lo) & (z_chunk < z_hi)  # ~50 MB bool
+            idx      = np.where(chunk_ok)[0]
+            if len(idx):
+                parts.append(pts[start + idx])
+        if not parts:
+            return pos, None, 0.0, [], 0.0, []
+        sub = np.concatenate(parts) if len(parts) > 1 else parts[0]
         if len(sub) < 10:
-            return None
-        uv_xy    = sub[:, :2]   # X, Y
+            return pos, None, 0.0, [], 0.0, []
+        uv_xy     = sub[:, :2]   # X, Y
         img_fname = _save_z_slice_image(uv_xy, float(pos), elev_thumb, run_dir)
-        return img_fname
+        sx, px    = _comb_score(sub[:, 0])   # X projection
+        sy, py    = _comb_score(sub[:, 1])   # Y projection
+        return pos, img_fname, sx, px, sy, py
 
     n_workers = max(1, (os.cpu_count() or 4) - 1)
+    slice_scores = []   # (pos, score_x, peaks_x, score_y, peaks_y)
     with ThreadPoolExecutor(max_workers=n_workers) as executor:
         future_map = {executor.submit(_z_worker, float(p)): float(p) for p in positions}
         for future in as_completed(future_map):
-            future.result()   # surface exceptions immediately
+            pos, img_fname, sx, px, sy, py = future.result()
+            slice_scores.append((pos, sx, px, sy, py))
             with bar_lock:
                 done_count[0] += 1
                 sys.stdout.write(_bar(done_count[0], time.time() - t_start))
@@ -1030,6 +1080,57 @@ def run_z_pass(
     sys.stdout.write("\n")
     elapsed = time.time() - t_start
     print(f"[pipeline] Z-pass done — {n_pos} slices in {elapsed:.0f}s", flush=True)
+
+    # ── Structural tier detection ─────────────────────────────────────────────
+    # Combined score = sum of X and Y comb scores.
+    # Geometric mean can't be used — beams running along the long axis produce
+    # a continuous histogram in that projection (sx≈0 always), zeroing the product.
+    # Sum degrades cleanly to whichever axis has the signal.
+    slice_scores.sort(key=lambda r: r[0])  # sort by Z position
+
+    # Step 1 — Z floor: grade clutter (road surface, vehicles, drainage) at
+    # Z < 3 m scores high and swamps structural tiers.  Exclude from scoring.
+    Z_STRUCTURAL_MIN = 3.0
+    above_grade = [(r, r[1] + r[3]) for r in slice_scores if r[0] >= Z_STRUCTURAL_MIN]
+
+    if not above_grade:
+        tiers = []
+    else:
+        scores_ag = np.array([s for _, s in above_grade])
+        threshold  = np.median(scores_ag) + 1.5 * np.std(scores_ag)
+
+        # Step 2 — collect candidates above threshold
+        candidates = []
+        for r, score in above_grade:
+            if score >= threshold:
+                pos, sx, px, sy, py = r
+                candidates.append({
+                    "z":       round(float(pos), 3),
+                    "score":   round(float(score), 2),
+                    "beams_x": [round(v, 3) for v in px],
+                    "beams_y": [round(v, 3) for v in py],
+                })
+
+        # Step 3 — non-maximum suppression: merge candidates within 0.5 m,
+        # keep the one with the highest score in each cluster.
+        NMS_RADIUS = 0.5
+        candidates.sort(key=lambda c: -c["score"])  # descending by score
+        suppressed = []
+        for c in candidates:
+            if not any(abs(c["z"] - s["z"]) < NMS_RADIUS for s in suppressed):
+                suppressed.append(c)
+        tiers = sorted(suppressed, key=lambda c: c["z"])  # back to Z order
+
+    tiers_path = run_dir / "tiers.json"
+    with open(tiers_path, "w") as f:
+        json.dump({"tiers": tiers}, f, indent=2)
+
+    print(f"[pipeline] Structural tiers detected: {len(tiers)}", flush=True)
+    for t in tiers:
+        print(f"           Z={t['z']:.2f}m  score={t['score']:.1f}  "
+              f"beams_x={len(t['beams_x'])}  beams_y={len(t['beams_y'])}", flush=True)
+    print(f"[pipeline] Saved tiers -> {tiers_path}", flush=True)
+    return tiers
 
 
 def run_pipeline(
@@ -1042,8 +1143,11 @@ def run_pipeline(
     out_dir: str = "results",
     launch: bool = True,
     launch_gd: bool = True,
+    pts: np.ndarray = None,
+    run_dir: Path = None,
 ) -> Path:
-    pts = load_cloud(cloud_path)
+    if pts is None:
+        pts = load_cloud(cloud_path)
 
     # Z filter
     z_col = 2
@@ -1063,9 +1167,12 @@ def run_pipeline(
 
     bounds = cloud_bounds(pts_z)
 
-    # Create timestamped run directory up front so images go there immediately
-    ts = time.strftime("%Y%m%dT%H%M%S")
-    run_dir = Path(out_dir) / ts
+    # Use provided run_dir or create a new timestamped one
+    if run_dir is None:
+        ts = time.strftime("%Y%m%dT%H%M%S")
+        run_dir = Path(out_dir) / ts
+    else:
+        ts = run_dir.name
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # Pre-render plan thumbnail once (reused by every slice image)
@@ -1313,9 +1420,28 @@ def _launch_viewer(out_dir: Path):
     )
 
 
+def _kill_port(port: int) -> None:
+    """Kill any process listening on the given TCP port (Windows)."""
+    try:
+        result = subprocess.run(
+            ["netstat", "-aon"], capture_output=True, text=True, timeout=5,
+        )
+        for line in result.stdout.splitlines():
+            if f":{port}" in line and "LISTENING" in line:
+                pid = line.split()[-1]
+                if pid.isdigit() and int(pid) > 0:
+                    subprocess.run(["taskkill", "/F", "/PID", pid],
+                                   capture_output=True, timeout=5)
+                    time.sleep(0.5)
+    except Exception:
+        pass
+
+
 def _push_and_launch_gatedetector(gates_json: Path):
     gd_dir = _GATEDETECTOR
+    _kill_port(8051)
     print(f"[pipeline] Launching GateDetector with {gates_json.name} ...", flush=True)
+    print(f"[pipeline]   -> http://localhost:8051", flush=True)
     subprocess.call(
         [sys.executable, str(gd_dir / "app.py"), str(gates_json)],
         cwd=str(gd_dir),
@@ -1325,12 +1451,12 @@ def _push_and_launch_gatedetector(gates_json: Path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="AutoGateDetector — headless gate detection")
     parser.add_argument("cloud", help="Path to .npy point cloud")
-    parser.add_argument("--axis", default="auto", choices=["X", "Y", "both", "auto", "Z"],
-                        help="Scan axis — X, Y, both, auto, or Z (Z-pass: XY slices along height)")
-    parser.add_argument("--step", type=float, default=0.5,
-                        help="Slice step in metres (default: 0.5)")
-    parser.add_argument("--thickness", type=float, default=0.5,
-                        help="Slab thickness in metres (default: 0.5)")
+    parser.add_argument("--axis", default="Z", choices=["Z"],
+                        help="Scan axis — Z (Z-pass: XY slices along height, structural tier detection)")
+    parser.add_argument("--step", type=float, default=0.1,
+                        help="Slice step in metres (default: 0.1)")
+    parser.add_argument("--thickness", type=float, default=0.1,
+                        help="Slab thickness in metres (default: 0.1)")
     parser.add_argument("--zmin", type=float, default=1.5,
                         help="Min Z to keep (default: 1.5)")
     parser.add_argument("--zmax", type=float, default=15.0,
@@ -1348,21 +1474,80 @@ if __name__ == "__main__":
     if not out_dir.is_absolute():
         out_dir = Path(__file__).parent / out_dir
 
-    if args.axis.upper() == "Z":
-        pts = load_cloud(args.cloud)
-        ts      = time.strftime("%Y%m%dT%H%M%S")
-        run_dir = out_dir / ts
-        run_dir.mkdir(parents=True, exist_ok=True)
-        run_z_pass(pts, run_dir, step_m=args.step, thickness_m=args.thickness)
+    pts      = load_cloud(args.cloud)
+    ts       = time.strftime("%Y%m%dT%H%M%S")
+    z_run    = out_dir / ts
+    z_run.mkdir(parents=True, exist_ok=True)
+    tiers    = run_z_pass(pts, z_run, step_m=args.step, thickness_m=args.thickness)
+
+    # Build per-tier Z spans for gate detection.
+    # Each span covers the open space between two consecutive structural beams.
+    BEAM_HALF   = 0.40   # half-depth margin to exclude the beam face itself
+    GRADE_FLOOR = 3.0    # below this is grade clutter — skip
+    MIN_SPAN    = 0.8    # ignore spans narrower than this (noise)
+
+    if tiers:
+        tier_zs = sorted(t["z"] for t in tiers)
+        spans = []
+        spans.append((GRADE_FLOOR, tier_zs[0] - BEAM_HALF))          # below first tier
+        for i in range(len(tier_zs) - 1):
+            spans.append((tier_zs[i] + BEAM_HALF, tier_zs[i + 1] - BEAM_HALF))
+        spans = [(lo, hi) for lo, hi in spans if hi - lo >= MIN_SPAN]
     else:
-        run_pipeline(
+        spans = [(GRADE_FLOOR, 20.0)]
+
+    print(f"\n[pipeline] ═══ X/Y gate detection — {len(spans)} Z span(s) ═══", flush=True)
+    for lo, hi in spans:
+        print(f"           Z={lo:.2f}–{hi:.2f} m  ({hi-lo:.2f} m tall)", flush=True)
+
+    # All spans share one run_dir so GateDetector finds all slice PNGs in one place
+    gd_ts      = time.strftime("%Y%m%dT%H%M%S")
+    gd_run_dir = out_dir / gd_ts
+    gd_run_dir.mkdir(parents=True, exist_ok=True)
+
+    span_jsons = []
+    for span_zmin, span_zmax in spans:
+        print(f"\n[pipeline] ── Span Z={span_zmin:.2f}–{span_zmax:.2f} m ──", flush=True)
+        gj = run_pipeline(
             cloud_path=args.cloud,
-            axis=args.axis,
-            step_m=args.step,
-            thickness_m=args.thickness,
-            zmin=args.zmin,
-            zmax=args.zmax,
+            axis="both",
+            step_m=0.5,
+            thickness_m=0.5,
+            zmin=span_zmin,
+            zmax=span_zmax,
             out_dir=str(out_dir),
-            launch=not args.no_launch,
-            launch_gd=not args.no_gd,
+            launch=False,
+            launch_gd=False,
+            pts=pts,
+            run_dir=gd_run_dir,
         )
+        if gj and gj.exists():
+            span_jsons.append(gj)
+
+    # Merge all span results into a single gates.json
+    merged_gates = []
+    merged_pipes = []
+    ref_meta     = None
+    for gj in span_jsons:
+        raw = json.loads(gj.read_text())
+        for g in raw.get("gates", []):
+            if g.get("gate_id") == "_CLOUD_META_":
+                ref_meta = g
+            else:
+                merged_gates.append(g)
+        merged_pipes.extend(raw.get("pipe_detections", []))
+
+    combined_json = gd_run_dir / f"{gd_ts}_gates.json"
+    payload = {
+        "cloud_path":      args.cloud,
+        "axis":            "BOTH",
+        "n_spans":         len(spans),
+        "n_gates":         len(merged_gates),
+        "gates":           ([ref_meta] if ref_meta else []) + merged_gates,
+        "pipe_detections": merged_pipes,
+    }
+    combined_json.write_text(json.dumps(payload, indent=2))
+    print(f"\n[pipeline] Merged {len(merged_gates)} gates from {len(spans)} spans → {combined_json.name}",
+          flush=True)
+
+    _push_and_launch_gatedetector(combined_json)
